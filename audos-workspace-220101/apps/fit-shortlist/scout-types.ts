@@ -40,6 +40,7 @@ export interface ProgramRow {
   gpa?: string | null;
   duration?: string | null;
   website?: string | null;
+  source_policy_version?: number | null;
   summary?: string | null;
   fit_reasons?: FitReason[] | string | null;
   status: ProgramStatus;
@@ -740,11 +741,14 @@ export interface DetailSection {
   bullets: DetailBullet[];
 }
 
+export const PROGRAM_SOURCE_POLICY_VERSION = 2;
+
 export interface ProgramDetails {
   sections: DetailSection[];
   sources: { title: string; url: string }[];
   missing?: string; // honest note about what the university's pages don't state
   generatedAt: string;
+  sourcePolicyVersion?: number;
 }
 
 // ---------------------------------------------------------------------------

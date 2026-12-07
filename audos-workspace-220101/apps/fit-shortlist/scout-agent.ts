@@ -25,6 +25,7 @@ import {
   MiscItem,
   ProfileData,
   ProgramDetails,
+  PROGRAM_SOURCE_POLICY_VERSION,
   profileFactsForBio,
   profileFactsKey,
   ProgramRow,
@@ -194,7 +195,7 @@ CRITICAL RULES:
 - If CURRENT PROFILE shows a completed or in-progress master's, MBA, MPhil, doctorate, or other postgraduate education, treat the student as looking for graduate/postgraduate opportunities unless they explicitly ask for a bachelor's/undergraduate search.
 - Answer questions about their current recommendations, shortlist, profile, brief, or documents directly from the state below — no action needed for reading.
 - SEARCH PROGRESS belongs only in the app's status indicator. Never write "Search running:" or any other in-progress status line in the student-facing reply.
-- SEARCH METHOD: first identify a program's official overview URL with a targeted academic-domain query, then open that page and search that exact official host for details. Prefer official university pages over aggregators. If official results are unavailable, still recommend relevant programs from general knowledge and clearly say: "Based on what I know — verify specific details on the official site." Never refuse to recommend solely because search evidence is incomplete. Aggregator results (e.g. MastersPortal, UCAS, Prospects.ac.uk) are not official sources — do not use their text content as programme data. However, they often link to official programme pages. Before falling back to general knowledge, extract any identifiable official university URL from aggregator listings and call web_fetch on it. Only fall back to general knowledge if no official URL can be identified after attempting this extraction.
+- SEARCH METHOD: use ONLY content fetched from a verified official domain of the named university. Never use aggregator, blog, listicle, forum, news, or general-knowledge content to create or populate a program card. If the official domain or relevant official page cannot be verified, return no program card and explain that verification was unavailable. Never treat a third-party link to a university page as evidence unless the university page itself is found and fetched.
 - DATE FRESHNESS: today is the date stated at the top of this prompt. Prefer 2026 or clearly labeled 2026–27 sources. If a deadline or application cycle has passed, say: "Note: this deadline may be for a past cycle — check the official site for 2027 intake dates." Never present an October 2025 or Fall 2026 application notice as currently open.
 - NUMERICAL FACTS: only state cohort size, class size, tuition, test averages, acceptance rates, rankings, or other figures when that exact number appears in official search evidence supplied this turn or in the stored program record. If it is not confirmed, say it is not listed on the official page. Never infer, extrapolate, or guess a statistic.
 - ACTION CONFIRMATION: when you emit a shortlist action, do not claim it is complete in the drafted reply. The system executes it after generation and replaces the reply with a confirmation only after the database call succeeds.
@@ -1511,8 +1512,44 @@ export async function enforcePreferencesOnPrograms(deps: AgentDeps): Promise<str
     level: knownLevel(deps),
   };
   let moved = 0;
+  let unverifiedMoved = 0;
   for (const p of deps.programs) {
-    // Banned links (social media, forums, listicles) are scrubbed everywhere.
+    // Existing cards are shown as verified only if the current policy marker
+    // and the explicit institutional domain both pass. Legacy cards are
+    // retained in the student's data but moved out of recommendations.
+    if (
+      p.program_type !== 'apprenticeship' &&
+      (p.source_policy_version !== PROGRAM_SOURCE_POLICY_VERSION || !isOfficialUniversityUrl(p.website || '', p.university))
+    ) {
+      if (p.status === 'recommended') {
+        try {
+          await deps.setStatus(p.id, 'skipped', {
+            reasons: ["The program doesn't match my expectations"],
+            note: 'Moved automatically: Scout could not verify this program against the current official-university source policy.',
+          });
+          p.status = 'skipped';
+          unverifiedMoved++;
+        } catch {
+          // Status persistence is best-effort; UI guards still suppress the card's claims.
+        }
+      }
+      try {
+        await deps.updateProgram(p.id, {
+          website: null,
+          tuition: null,
+          deadline: null,
+          tests: null,
+          gpa: null,
+          duration: null,
+          summary: null,
+          fit_reasons: [],
+          source_policy_version: null,
+        });
+      } catch {
+        // Clearing legacy claims is best-effort; UI guards still suppress them.
+      }
+      continue;
+    }
     if (p.website && isBannedHost(p.website)) {
       try {
         await deps.updateProgram(p.id, { website: null });
@@ -1532,7 +1569,10 @@ export async function enforcePreferencesOnPrograms(deps: AgentDeps): Promise<str
       // keep checking the rest
     }
   }
-  return moved ? [`Moved ${moved} recommendation${moved === 1 ? '' : 's'} that no longer match your preferences to Skipped`] : [];
+  return [
+    ...(moved ? [`Moved ${moved} recommendation${moved === 1 ? '' : 's'} that no longer match your preferences to Skipped`] : []),
+    ...(unverifiedMoved ? [`Moved ${unverifiedMoved} older program card${unverifiedMoved === 1 ? '' : 's'} to Skipped because its source was not verified against the current official-university policy`] : []),
+  ];
 }
 
 // Answers the student already gave in chat but that never got saved (an old
@@ -1856,32 +1896,169 @@ export function deadlineStatus(text: string, now = new Date()): 'future' | 'past
 // Hosts that are NEVER acceptable as a program link (social, forums, video,
 // blogs, Q&A, scholarship listicles) — the Facebook-group incident class.
 const BANNED_HOST_RE =
-  /(facebook\.|fb\.com|instagram\.|twitter\.|(^|\.)x\.com|linkedin\.|reddit\.|quora\.|youtube\.|youtu\.be|tiktok\.|medium\.com|wikipedia\.|wikihow\.|blogspot\.|wordpress\.|tumblr\.|pinterest\.|whatsapp\.|telegram\.|discord\.|scholarship|essay|coursehero|chegg|studocu|slideshare|scribd|yelp\.|glassdoor|indeed\.|apply\s?board|applyboard|yocket|shiksha|collegedunia|leverageedu|idp\.com|timeshighereducation)/i;
+  /(^|\.)(?:facebook|fb|instagram|twitter|x|linkedin|reddit|quora|youtube|youtu|tiktok|medium|wikipedia|wikihow|blogspot|wordpress|tumblr|pinterest|whatsapp|telegram|discord|scholarship|essay|coursehero|chegg|studocu|slideshare|scribd|yelp|glassdoor|indeed|applyboard|yocket|shiksha|collegedunia|leverageedu|idp|timeshighereducation)(?:\.|$)/i;
 
 function isBannedHost(url: string): boolean {
   const host = hostOf(url);
-  return !!host && BANNED_HOST_RE.test(host);
+  return !!host && (BANNED_HOST_RE.test(host) || /(^|\.)(?:applyboard|idp|timeshighereducation|mastersportal|bachelorsportal|studyportals|educations|topuniversities|usnews|niche|collegefactual|petersons|hotcourses|findamasters|masterstudies|bachelorstudies)(?:\.|$)/i.test(host));
 }
 
-const UNIVERSITY_NAME_STOPWORDS = new Set([
-  'university', 'college', 'institute', 'institution', 'school', 'state', 'the', 'of', 'and', 'for', 'at', 'in',
-]);
+// Explicitly verified university web estates. Do not infer ownership from a
+// generic academic TLD or a university name appearing in an unrelated hostname.
+// Add domains here only after confirming them from the institution itself.
+const OFFICIAL_UNIVERSITY_DOMAINS: Record<string, string[]> = {
+  'carnegie mellon university': ['cmu.edu'],
+  'carnegie mellon': ['cmu.edu'],
+  'cmu': ['cmu.edu'],
+  'mit': ['mit.edu'],
+  'massachusetts institute of technology': ['mit.edu'],
+  'stanford': ['stanford.edu'],
+  'stanford university': ['stanford.edu'],
+  'berkeley': ['berkeley.edu'],
+  'uc berkeley': ['berkeley.edu'],
+  'university of california berkeley': ['berkeley.edu'],
+  'university of michigan': ['umich.edu'],
+  'university of edinburgh': ['ed.ac.uk'],
+  'edinburgh': ['ed.ac.uk'],
+  'university of manchester': ['manchester.ac.uk'],
+  'manchester': ['manchester.ac.uk'],
+  'imperial college london': ['imperial.ac.uk'],
+  'imperial': ['imperial.ac.uk'],
+  'ucl': ['ucl.ac.uk'],
+  'university college london': ['ucl.ac.uk'],
+  'university of bristol': ['bristol.ac.uk'],
+  'bristol': ['bristol.ac.uk'],
+  'university of warwick': ['warwick.ac.uk'],
+  'warwick': ['warwick.ac.uk'],
+  'university of glasgow': ['gla.ac.uk'],
+  'glasgow': ['gla.ac.uk'],
+  'university of toronto': ['utoronto.ca'],
+  'toronto': ['utoronto.ca'],
+  'university of british columbia': ['ubc.ca'],
+  'ubc': ['ubc.ca'],
+  'mcgill university': ['mcgill.ca'],
+  'mcgill': ['mcgill.ca'],
+  'university of waterloo': ['uwaterloo.ca'],
+  'waterloo': ['uwaterloo.ca'],
+  'university of alberta': ['ualberta.ca'],
+  'alberta': ['ualberta.ca'],
+  'ecole polytechnique': ['polytechnique.edu'],
+  'universite paris saclay': ['universite-paris-saclay.fr'],
+  'sorbonne universite': ['sorbonne-universite.fr'],
+  'sciences po': ['sciencespo.fr'],
+  'tu munich': ['tum.de'],
+  'technical university of munich': ['tum.de'],
+  'lmu munich': ['lmu.de'],
+  'heidelberg university': ['uni-heidelberg.de'],
+  'humboldt university': ['hu-berlin.de'],
+  'rwth aachen': ['rwth-aachen.de'],
+  'delft university of technology': ['tudelft.nl'],
+  'university of amsterdam': ['uva.nl'],
+  'leiden university': ['leidenuniv.nl'],
+  'eindhoven university of technology': ['tue.nl'],
+  'university of melbourne': ['unimelb.edu.au'],
+  'melbourne': ['unimelb.edu.au'],
+  'university of sydney': ['sydney.edu.au'],
+  'sydney': ['sydney.edu.au'],
+  'anu': ['anu.edu.au'],
+  'australian national university': ['anu.edu.au'],
+  'university of queensland': ['uq.edu.au'],
+  'queensland': ['uq.edu.au'],
+  'monash university': ['monash.edu'],
+  'monash': ['monash.edu'],
+  'iit bombay': ['iitb.ac.in'],
+  'iit delhi': ['iitd.ac.in'],
+  'indian institute of science': ['iisc.ac.in'],
+  'iit madras': ['iitm.ac.in'],
+  'iit kanpur': ['iitk.ac.in'],
+  'trinity college dublin': ['tcd.ie'],
+  'university college dublin': ['ucd.ie'],
+  'university of galway': ['universityofgalway.ie'],
+  'university of bologna': ['unibo.it'],
+  'sapienza university of rome': ['uniroma1.it'],
+  'politecnico di milano': ['polimi.it'],
+  'university of tokyo': ['u-tokyo.ac.jp'],
+  'kyoto university': ['kyoto-u.ac.jp'],
+  'kyoto': ['kyoto-u.ac.jp'],
+  'osaka university': ['osaka-u.ac.jp'],
+  'osaka': ['osaka-u.ac.jp'],
+  'tsinghua university': ['tsinghua.edu.cn'],
+  'peking university': ['pku.edu.cn'],
+  'fudan university': ['fudan.edu.cn'],
+  'university of hong kong': ['hku.hk'],
+  'chinese university of hong kong': ['cuhk.edu.hk'],
+  'hong kong university of science and technology': ['ust.hk'],
+  'eth zurich': ['ethz.ch'],
+  'epfl': ['epfl.ch'],
+  'university of zurich': ['uzh.ch'],
+  'kth royal institute of technology': ['kth.se'],
+  'lund university': ['lunduniversity.lu.se'],
+  'uppsala university': ['uu.se'],
+  'university of copenhagen': ['ku.dk'],
+  'technical university of denmark': ['dtu.dk'],
+  'aarhus university': ['au.dk'],
+  'university of oslo': ['uio.no'],
+  'norwegian university of science and technology': ['ntnu.edu'],
+  'university of bergen': ['uib.no'],
+  'university of helsinki': ['helsinki.fi'],
+  'helsinki': ['helsinki.fi'],
+  'aalto university': ['aalto.fi'],
+  'university of auckland': ['auckland.ac.nz'],
+  'auckland': ['auckland.ac.nz'],
+  'university of otago': ['otago.ac.nz'],
+  'otago': ['otago.ac.nz'],
+  'victoria university of wellington': ['wgtn.ac.nz'],
+  'university of cape town': ['uct.ac.za'],
+  'cape town': ['uct.ac.za'],
+  'university of the witwatersrand': ['wits.ac.za'],
+  'witwatersrand': ['wits.ac.za'],
+  'stellenbosch university': ['sun.ac.za'],
+  'stellenbosch': ['sun.ac.za'],
+  'seoul national university': ['snu.ac.kr'],
+  'kaist': ['kaist.ac.kr'],
+  'yonsei university': ['yonsei.ac.kr'],
+  'united arab emirates university': ['uaeu.ac.ae'],
+  'khalifa university': ['ku.ac.ae'],
+  'american university of sharjah': ['aus.edu'],
+  'university of turku': ['utu.fi'],
+  'university of barcelona': ['ub.edu'],
+  'autonomous university of barcelona': ['uab.cat'],
+  'complutense university of madrid': ['ucm.es'],
+  'university of lisbon': ['ulisboa.pt'],
+  'university of porto': ['up.pt'],
+  'nova university lisbon': ['unl.pt'],
+  'national university of singapore': ['nus.edu.sg'],
+  'nus': ['nus.edu.sg'],
+  'nanyang technological university': ['ntu.edu.sg'],
+  'ntu': ['ntu.edu.sg'],
+  'singapore management university': ['smu.edu.sg'],
+  'smu': ['smu.edu.sg'],
+};
 
-// A program link must live on the university's own web estate: academic TLDs
-// (.edu, .ac.xx, .edu.xx) or a host that carries the university's name/acronym.
-function isAcademicHost(host: string, university: string): boolean {
-  if (!host) return false;
-  if (/\.edu$|\.edu\.[a-z]{2,3}$|\.ac\.[a-z]{2,3}$|\.ac\.uk$/i.test(host)) return true;
-  const words = normText(university)
-    .split(' ')
-    .filter((w) => w.length > 1 && !UNIVERSITY_NAME_STOPWORDS.has(w));
-  if (words.some((w) => w.length >= 4 && host.includes(w))) return true;
-  const significant = normText(university)
-    .split(' ')
-    .filter((w) => w.length > 2 && w !== 'of' && w !== 'the' && w !== 'and' && w !== 'for');
-  const acronym = significant.map((w) => w[0]).join('');
-  if (acronym.length >= 3 && host.split('.')[0].includes(acronym)) return true;
-  return false;
+function universityLookupKey(university: string): string {
+  return normText(university.normalize('NFD').replace(/[\u0300-\u036f]/g, ''));
+}
+
+function officialDomainsFor(university: string): string[] {
+  return OFFICIAL_UNIVERSITY_DOMAINS[universityLookupKey(university)] || [];
+}
+
+function canonicalUniversityKey(university: string): string {
+  return officialDomainsFor(university).slice().sort().join('|') || universityLookupKey(university);
+}
+
+export function isOfficialUniversityUrl(url: string, university: string): boolean {
+  let host = '';
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:') return false;
+    host = parsed.hostname.replace(/^www\./i, '').toLowerCase();
+  } catch {
+    return false;
+  }
+  const domains = officialDomainsFor(university);
+  if (!host || !domains.length || isBannedHost(url) || isAggregatorUrl(url)) return false;
+  return domains.some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 // ---------------------------------------------------------------------------
@@ -2103,23 +2280,8 @@ function isAggregatorUrl(url: string): boolean {
   return /(applyboard|idp\.com|timescoursefinder|free-apply|mastersportal|bachelorsportal|studyportals|educations\.com|topuniversities|usnews|niche|collegefactual|petersons|hotcourses|findamasters|masterstudies|bachelorstudies|globalreach\.in|ciceducationhub)/i.test(host);
 }
 
-const KNOWN_OFFICIAL_ACADEMIC_HOSTS = new Set([
-  'utoronto.ca', 'ubc.ca', 'mcgill.ca', 'uwaterloo.ca', 'ualberta.ca',
-  'polytechnique.edu', 'universite-paris-saclay.fr', 'sorbonne-universite.fr', 'sciencespo.fr',
-  'tum.de', 'lmu.de', 'uni-heidelberg.de', 'hu-berlin.de', 'rwth-aachen.de',
-  'tudelft.nl', 'uva.nl', 'leidenuniv.nl', 'tue.nl',
-]);
-
-function isOfficialAcademicResultUrl(url: string): boolean {
-  const host = hostOf(url);
-  if (!host || isAggregatorUrl(url) || isBannedHost(url)) return false;
-  if (/(?:\.ac\.uk|\.edu|\.ac\.sg|\.edu\.au|\.ac\.nz|\.edu\.sg|\.ac\.in|\.edu\.hk)$/i.test(host)) return true;
-  if (/(?:^|\.)university\.ca$/i.test(host) || /(?:^|\.)(?:uni|tu)-[a-z0-9-]+\.de$/i.test(host)) return true;
-  return [...KNOWN_OFFICIAL_ACADEMIC_HOSTS].some((known) => host === known || host.endsWith(`.${known}`));
-}
-
-async function fetch_programme_page(url: string): Promise<ProgramHit | null> {
-  if (!isOfficialAcademicResultUrl(url)) return null;
+async function fetch_programme_page(url: string, university: string): Promise<ProgramHit | null> {
+  if (!isOfficialUniversityUrl(url, university)) return null;
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => controller.abort(), 30_000);
   try {
@@ -2132,9 +2294,11 @@ async function fetch_programme_page(url: string): Promise<ProgramHit | null> {
     const data = await res.json().catch(() => null);
     if (!res.ok) return null;
     const payload = data?.result || data?.body || data;
+    const finalUrl = s(payload?.url, 300) || url;
+    if (!isOfficialUniversityUrl(finalUrl, university)) return null;
     const content = s(payload?.content || payload?.data?.content, 12000);
     if (!content) return null;
-    return { title: 'Official programme page', link: s(payload?.url, 300) || url, snippet: content };
+    return { title: 'Official programme page', link: finalUrl, snippet: content };
   } catch {
     return null;
   } finally {
@@ -2152,35 +2316,27 @@ const PROGRAMME_FETCH_BLOCKED_HOSTS = [
   'nomadcredit.com', 'academia.stackexchange.com',
 ];
 
-const UNIVERSITY_QUERY_STOPWORDS = new Set([
-  'of', 'the', 'university', 'college', 'école', 'ecole', 'national', 'institute',
-]);
-
 async function searchWithProgrammePageFetch(query: string, limit: number): Promise<ProgramHit[]> {
   const results: ProgramHit[] = await webSearch(query, limit);
   const universityName = query.match(/"([^"]+)"/)?.[1] || '';
-  const universityKeywords = universityName
-    .toLowerCase()
-    .split(/\s+/)
-    .map((word) => word.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, ''))
-    .filter((word) => word && !UNIVERSITY_QUERY_STOPWORDS.has(word));
+  if (!universityName) return [];
 
-  // Fetch the first official academic result that is visibly relevant to the
-  // university in this query, without spending calls on aggregators or forums.
+  // Never return general web results to downstream extraction. Find an
+  // institution-owned result, fetch it, and return only that official content.
   const official = results.find((hit) => {
     const link = s(hit.link, 300);
     const host = hostOf(link);
-    if (!host || PROGRAMME_FETCH_BLOCKED_HOSTS.some((blocked) =>
+    if (!isOfficialUniversityUrl(link, universityName)) return false;
+    if (PROGRAMME_FETCH_BLOCKED_HOSTS.some((blocked) =>
       blocked === 'studyabroad'
         ? host.includes(blocked)
         : host === blocked || host.endsWith(`.${blocked}`)
     )) return false;
-    const linkText = `${host} ${s(hit.title, 300)} ${s(hit.displayedLink, 300)} ${link}`.toLowerCase();
-    return universityKeywords.some((keyword) => linkText.includes(keyword)) && isOfficialAcademicResultUrl(link);
+    return true;
   });
-  if (!official?.link) return results;
-  const page = await fetch_programme_page(official.link);
-  return page ? [page, ...results] : results;
+  if (!official?.link) return [];
+  const page = await fetch_programme_page(official.link, universityName);
+  return page ? [page] : [];
 }
 
 function isCatalogUrl(hit: ProgramHit): boolean {
@@ -2205,7 +2361,7 @@ function isLikelyProgramPageHit(hit: ProgramHit, raw: any, level: string): boole
   const text = hitText(hit).toLowerCase();
   const tokens = meaningfulProgramTokens(s(raw?.program_name, 180));
   const tokenMatches = tokens.filter((token) => text.includes(token)).length;
-  if (tokens.length > 0 && tokenMatches === 0) return false;
+  if (tokens.length && tokenMatches < Math.max(1, Math.ceil(tokens.length * 0.6))) return false;
   if (level === 'graduate' && !isGraduateText(text)) return false;
   if (level === 'undergraduate' && isGraduateText(text) && !isUndergraduateText(text)) return false;
   return true;
@@ -2218,13 +2374,13 @@ function findHitForUrl(url: string, hits: ProgramHit[]): ProgramHit | null {
 }
 
 function findProgramPageHit(raw: any, hits: ProgramHit[], level: string): ProgramHit | null {
+  const uni = s(raw?.university, 140);
   const rawWebsite = s(raw?.website, 300);
   const exact = findHitForUrl(rawWebsite, hits);
-  if (exact && isLikelyProgramPageHit(exact, raw, level)) return exact;
-  const uni = s(raw?.university, 140);
-  return (
-    hits.find((h) => isLikelyProgramPageHit(h, raw, level) && isAcademicHost(hostOf(s(h.link, 300)), uni)) || null
-  );
+  if (exact && isOfficialUniversityUrl(s(exact.link, 300), uni) && isLikelyProgramPageHit(exact, raw, level)) return exact;
+  return hits.find((h) =>
+    isOfficialUniversityUrl(s(h.link, 300), uni) && isLikelyProgramPageHit(h, raw, level)
+  ) || null;
 }
 
 function hasNumberSupport(value: string, evidence: string): boolean {
@@ -2267,9 +2423,9 @@ interface PendingProgram {
   country: string;
   location: string;
   website: string;
-  summaryFallback: string;
   hit: ProgramHit;
   extra: ProgramHit[];
+  verifiedPage: boolean;
 }
 
 function ownSiteHits(p: PendingProgram, pool: ProgramHit[]): ProgramHit[] {
@@ -2277,7 +2433,7 @@ function ownSiteHits(p: PendingProgram, pool: ProgramHit[]): ProgramHit[] {
   const seen = new Set<string>();
   const out: ProgramHit[] = [];
   for (const h of all) {
-    if (!h) continue;
+    if (!h || !isOfficialUniversityUrl(s(h.link, 300), p.university)) continue;
     const key = normalizedUrl(s(h.link, 300)) || s(h.title, 140);
     if (key && seen.has(key)) continue;
     if (key) seen.add(key);
@@ -2291,9 +2447,9 @@ function ownSiteEvidence(p: PendingProgram, pool: ProgramHit[]): string {
 }
 
 // Programme pages are fetched through the registered anti-bot-safe server
-// function, and only after the academic-domain guard has accepted the URL.
-async function fetchOfficialPageEvidence(url: string): Promise<ProgramHit[]> {
-  const hit = await fetch_programme_page(url);
+// function, and only after the named university's official-domain guard passes.
+async function fetchOfficialPageEvidence(url: string, university: string): Promise<ProgramHit[]> {
+  const hit = await fetch_programme_page(url, university);
   return hit ? [hit] : [];
 }
 
@@ -2315,6 +2471,7 @@ async function expandProgramEvidence(pending: PendingProgram[], unlimited = fals
       // Step 1: identify the official overview page with a named-university query.
       const overviewHits = await search(`"${p.university}" "${p.program_name}" official programme overview`, 6);
       const overview = overviewHits.find((hit) =>
+        isOfficialUniversityUrl(s(hit.link, 300), p.university) &&
         isLikelyProgramPageHit(hit, { program_name: p.program_name }, p.degree_type.toLowerCase().includes('bachelor') ? 'undergraduate' : 'graduate')
       );
       if (overview?.link) {
@@ -2329,14 +2486,17 @@ async function expandProgramEvidence(pending: PendingProgram[], unlimited = fals
       if (!host) return;
       const universityName = `"${p.university}"`;
       const [page, fees, deadlines, academics, differentiators] = await Promise.all([
-        fetchOfficialPageEvidence(p.website),
+        fetchOfficialPageEvidence(p.website, p.university),
         search(`${universityName} ${tokens} tuition fees cost`, 4),
         search(`${universityName} ${tokens} application deadline admissions "${year}" OR "${nextYear}"`, 5),
         search(`${universityName} ${tokens} faculty research curriculum modules cohort "class size"`, 5),
         search(`${universityName} ${tokens} "placement year" internship "exchange partner" "study abroad" "alumni network" careers`, 5),
       ]);
+      p.verifiedPage = page.some((h) =>
+        isOfficialUniversityUrl(s(h.link, 300), p.university) && sameSite(p.website, h.link)
+      );
       p.extra = [...page, ...overviewHits, ...fees, ...deadlines, ...academics, ...differentiators].filter(
-        (h) => h.link && sameSite(p.website, h.link)
+        (h) => h.link && isOfficialUniversityUrl(h.link, p.university) && sameSite(p.website, h.link)
       );
     })
   );
@@ -2424,82 +2584,15 @@ interface DiscoveryOptions {
 }
 
 async function addKnowledgeFallback(
-  criteria: SearchCriteria,
-  deps: AgentDeps,
+  _criteria: SearchCriteria,
+  _deps: AgentDeps,
   searchReason: string,
-  options: DiscoveryOptions = {}
+  _options: DiscoveryOptions = {}
 ): Promise<DiscoveryResult> {
-  const majors = s(criteria.focus, 160) || knownMajors(deps);
-  const university = s(criteria.university, 120);
-  const locations = s(criteria.locations, 160) || knownLocations(deps);
-  const level = resolveSearchLevel(criteria, deps);
-  const budget = s(criteria.budget, 80) || knownBudget(deps);
-  const count: number | null = options.unlimited ? null : 5;
-  if (!majors && !university) return { added: 0, reason: searchReason };
-
-  try {
-    const res = await llmChat(
-      [
-        {
-          role: 'system',
-          content:
-            'You suggest established university programs from general knowledge when live official-site search is incomplete. Return ONLY valid JSON. Never include tuition, deadlines, cohort sizes, test averages, acceptance rates, rankings, or any other numerical facts.',
-        },
-        {
-          role: 'user',
-          content: `${count === null ? 'Suggest every relevant program supported by the available information' : `Suggest up to ${count} relevant programs`} for this student.\nField: ${majors || 'open'}\nUniversity restriction: ${university || 'none'}\nLevel: ${level || 'open'}\nLocation: ${locations || 'open'}\nBudget preference: ${budget || 'not stated'}\nAlready shown: ${deps.programs.map((p) => `${p.university} — ${p.program_name}`).join('; ') || 'none'}\n\nReturn ONLY JSON: {"programs":[{"university":"","program_name":"","degree_type":"","location":"","why_relevant":"one cautious sentence based only on the program title, level, location, and the student's stated goal"}]}. Do not invent URLs or statistics.`,
-        },
-      ],
-      { maxTokens: 1000 }
-    );
-    const parsed = extractJson(res.content);
-    const targetCountries = prefCountries(locations);
-    const targetCities = prefCities(locations);
-    const existing = new Set(deps.programs.map((p) => `${p.university}|${p.program_name}`.toLowerCase()));
-    const items: NewProgram[] = [];
-    for (const raw of asArr<any>(parsed?.programs)) {
-      const universityName = s(raw?.university, 140);
-      const programName = s(raw?.program_name, 180);
-      const degreeType = s(raw?.degree_type, 80);
-      const location = s(raw?.location, 120);
-      const requestedUniversity = normText(university);
-      const candidateUniversity = normText(universityName);
-      if (
-        requestedUniversity &&
-        !candidateUniversity.includes(requestedUniversity) &&
-        !requestedUniversity.includes(candidateUniversity)
-      ) continue;
-      const levelText = `${programName} ${degreeType}`;
-      if (level === 'graduate' && !isGraduateText(levelText)) continue;
-      if (level === 'undergraduate' && isGraduateText(levelText) && !isUndergraduateText(levelText)) continue;
-      const country = canonicalCountry(location);
-      if (targetCountries.length && (!country || !targetCountries.includes(country))) continue;
-      if (targetCities.length && !cityMatches(normText(location), targetCities)) continue;
-      const key = `${universityName}|${programName}`.toLowerCase();
-      if (!universityName || !programName || existing.has(key)) continue;
-      existing.add(key);
-      items.push({
-        university: universityName,
-        program_name: programName,
-        degree_type: degreeType,
-        location,
-        summary: 'Based on what I know — verify specific details on the official site.',
-        fit_reasons: [],
-      });
-      if (count !== null && items.length >= count) break;
-    }
-    if (!items.length) return { added: 0, reason: searchReason };
-    const added = await deps.addPrograms(items);
-    return added > 0
-      ? {
-          added,
-          caveat: `Live official-site evidence was incomplete (${searchReason}). Based on what I know — verify specific details on the official site. Budget limits are not treated as verified without an official tuition figure.`,
-        }
-      : { added: 0, reason: searchReason };
-  } catch (error) {
-    rethrowAgentApiError(error);
-    return { added: 0, reason: searchReason };
-  }
+  return {
+    added: 0,
+    reason: `I couldn't verify a program page on the university's official website. ${searchReason}`,
+  };
 }
 
 export async function discoverPrograms(
@@ -2541,9 +2634,15 @@ export async function discoverPrograms(
   const hits: ProgramHit[] = [];
   for (const q of queries) {
     const results = await searchWithProgrammePageFetch(q, 10);
+    const queriedUniversity = q.match(/"([^"]+)"/)?.[1] || '';
     for (const r of results) {
+      if (!isOfficialUniversityUrl(s(r.link, 300), queriedUniversity)) continue;
       const key = normalizedUrl(s(r.link, 300));
-      if (key && !hits.some((h) => normalizedUrl(s(h.link, 300)) === key)) hits.push(r);
+      if (
+        key &&
+        isOfficialUniversityUrl(s(r.link, 300), queriedUniversity) &&
+        !hits.some((h) => normalizedUrl(s(h.link, 300)) === key)
+      ) hits.push(r);
     }
   }
   if (!hits.length) {
@@ -2600,14 +2699,23 @@ export async function discoverPrograms(
   for (const raw of rawPrograms) {
     const uni = s(raw?.university, 140);
     const name = s(raw?.program_name, 180);
-    if (!uni || !name) continue;
+    if (!uni || !name || !officialDomainsFor(uni).length) continue;
+    const universityKey = canonicalUniversityKey(uni);
+    const candidateQueries = queries.filter(
+      (q) => canonicalUniversityKey(q.match(/"([^"]+)"/)?.[1] || '') === universityKey
+    );
+    if (!candidateQueries.length) continue;
 
-    // Link policy: must be a real hit, on the university's own academic host.
-    const programHit = findProgramPageHit(raw, hits, level);
+    // Link policy: every candidate needs a real hit on an explicitly verified
+    // domain belonging to its named university.
+    const candidateHits = hits.filter((hit) =>
+      candidateQueries.some((query) => isOfficialUniversityUrl(s(hit.link, 300), query.match(/"([^"]+)"/)?.[1] || ''))
+    );
+    const programHit = findProgramPageHit(raw, candidateHits, level);
     if (!programHit?.link) continue;
-    const website = programOverviewUrl(s(programHit.link, 300));
+    const website = s(programHit.link, 300);
     const host = hostOf(website);
-    if (isBannedHost(website) || !isAcademicHost(host, uni)) continue;
+    if (isBannedHost(website) || !isOfficialUniversityUrl(website, uni)) continue;
 
     // Level policy.
     const levelEvidence = `${name} ${s(raw?.degree_type, 80)} ${hitText(programHit)}`;
@@ -2638,9 +2746,9 @@ export async function discoverPrograms(
       country,
       location: [city, country].filter(Boolean).join(', '),
       website,
-      summaryFallback: s(raw?.summary, 400),
       hit: programHit,
       extra: [],
+      verifiedPage: false,
     });
     if (count !== null && pending.length >= count + 2) break;
   }
@@ -2654,22 +2762,26 @@ export async function discoverPrograms(
     );
   }
 
-  // Enrich: site-scoped evidence → verified facts (richer cards, no guesses).
+  // Enrich only from fetched pages on each institution's verified web estate.
   deps.setWorking('Checking fees, deadlines, and details…');
   await expandProgramEvidence(pending, options.unlimited === true);
+  const verifiedPending = pending.filter((p) => p.verifiedPage && isOfficialUniversityUrl(p.website, p.university));
+  if (!verifiedPending.length) {
+    return { added: 0, reason: 'No official university program pages could be fetched and verified.' };
+  }
   let facts: Awaited<ReturnType<typeof extractProgramFacts>> = {};
   try {
-    facts = await extractProgramFacts(pending, hits, prefs);
+    facts = await extractProgramFacts(verifiedPending, verifiedPending.flatMap((p) => ownSiteHits(p, p.extra)), prefs);
   } catch (error) {
     rethrowAgentApiError(error);
     facts = {};
   }
 
   const items: NewProgram[] = [];
-  for (let i = 0; i < pending.length; i++) {
-    const p = pending[i];
+  for (let i = 0; i < verifiedPending.length; i++) {
+    const p = verifiedPending[i];
     const f = facts[i];
-    const ev = ownSiteEvidence(p, hits);
+    const ev = ownSiteEvidence(p, ownSiteHits(p, p.extra));
     const tuition = cleanSourcedFact(f?.tuition, ev, 'tuition');
     const gpa = cleanSourcedFact(f?.gpa, ev, 'gpa');
     const tests = cleanSourcedFact(f?.tests, ev, 'tests');
@@ -2693,6 +2805,7 @@ export async function discoverPrograms(
     }
 
     const programEvidence = ev.replace(/,/g, '');
+    if (!programEvidence.trim()) continue;
     const studentEvidence = [
       majors,
       level,
@@ -2745,6 +2858,8 @@ export async function discoverPrograms(
       ? fitReasons
       : [];
 
+    const summary = cleanSourcedSummary(f?.summary, ev);
+    if (!summary) continue;
     items.push({
       university: p.university,
       program_name: p.program_name,
@@ -2756,19 +2871,18 @@ export async function discoverPrograms(
       gpa,
       duration,
       website: p.website,
-      summary: cleanSourcedSummary(f?.summary, ev) || cleanSourcedSummary(p.summaryFallback, ev),
+      source_policy_version: PROGRAM_SOURCE_POLICY_VERSION,
+      summary,
       fit_reasons: fullySupportedFit,
     });
     if (count !== null && items.length >= count) break;
   }
 
   if (!items.length) {
-    return addKnowledgeFallback(
-      criteria,
-      deps,
-      s(parsed?.reason, 240) || 'official results did not provide enough verified detail',
-      options
-    );
+    return {
+      added: 0,
+      reason: s(parsed?.reason, 240) || 'Official program pages were found, but they did not provide enough verifiable program details.',
+    };
   }
 
   const added = await deps.addPrograms(items);
@@ -2790,12 +2904,13 @@ function cleanSourcedSummary(value: unknown, evidenceBlob: string): string {
   const text = s(value, 620);
   if (!text) return '';
   const evidence = evidenceBlob.toLowerCase().replace(/,/g, '');
-  return text
-    .split(/(?<=[.!?])\s+/)
-    .filter((sentence) => {
-      const numbers = sentence.toLowerCase().replace(/,/g, '').match(/\d+(?:\.\d+)?/g) || [];
-      return numbers.every((number) => evidence.includes(number));
-    })
+  const rawSentences = text.split(/(?<=[.!?])\s+/).filter(Boolean);
+  const accepted: string[] = [];
+  for (const sentence of rawSentences) {
+    if (!bulletSupported(sentence, evidence)) continue;
+    accepted.push(sentence);
+  }
+  return accepted
     .join(' ')
     .trim();
 }
@@ -2824,6 +2939,7 @@ export async function researchProgramDetails(program: ProgramRow): Promise<Progr
   const tokens = meaningfulProgramTokens(s(program.program_name, 180)).slice(0, 5).join(' ');
   const year = new Date().getFullYear();
   const scope = `"${uni}"`;
+  if (!program.website || !isOfficialUniversityUrl(program.website, uni)) return null;
   const queries = [
     `${scope} ${tokens} program overview curriculum courses structure`,
     `${scope} ${tokens} admission entry requirements`,
@@ -2836,25 +2952,25 @@ export async function researchProgramDetails(program: ProgramRow): Promise<Progr
   const seenHits = new Set<string>();
   const keepHit = (h: ProgramHit) => {
     const url = s(h.link, 300);
-    if (!url || isBannedHost(url)) return;
+    if (!url || isBannedHost(url) || !isOfficialUniversityUrl(url, uni)) return;
     const key = normalizedUrl(url) || url;
     if (seenHits.has(key)) return;
-    // Official-estate policy: the program page's own site, or an academic host
-    // carrying the university's name. Nothing third-party feeds this view.
-    const onOwnSite = program.website ? sameSite(program.website, url) : false;
-    if (!onOwnSite && !isAcademicHost(hostOf(url), uni)) return;
+    const onProgramSite = sameSite(program.website || '', url);
+    if (!onProgramSite) return;
     seenHits.add(key);
     hits.push(h);
   };
-  // The program page itself is always evidence.
-  if (program.website) {
-    keepHit({ title: `${uni} — ${s(program.program_name, 180)}`, link: program.website, snippet: s(program.summary, 300) });
-  }
+  // Only add page content after a live fetch; the stored card summary is not
+  // independent official-page evidence.
+  const programPage = await fetch_programme_page(program.website, uni);
+  if (programPage) keepHit(programPage);
   for (const q of queries) {
     const results = await searchWithProgrammePageFetch(q, 6);
-    for (const r of results) keepHit(r);
+    for (const r of results) {
+      if (sameSite(program.website, s(r.link, 300))) keepHit(r);
+    }
   }
-  if (hits.length < 2) return null;
+  if (!programPage || hits.length < 2) return null;
 
   const pool = hits.slice(0, 24);
   const evidence = pool
@@ -2932,17 +3048,21 @@ Rules:
   for (const h of pool) {
     const url = s(h.link, 300);
     const key = normalizedUrl(url) || url;
-    if (!url || seenSources.has(key)) continue;
+    if (!url || !isOfficialUniversityUrl(url, uni) || seenSources.has(key)) continue;
     seenSources.add(key);
     sources.push({ title: s(h.title, 110) || hostOf(url) || 'University page', url });
     if (sources.length >= 5) break;
   }
+  if (!sources.length) return null;
 
+  if (sources.some((source) => !isOfficialUniversityUrl(source.url, uni))) return null;
+  if (sections.some((section) => section.bullets.some((bullet) => !bullet.source || !isOfficialUniversityUrl(bullet.source, uni)))) return null;
   return {
     sections,
     sources,
     missing: s(parsed?.missing, 300) || undefined,
     generatedAt: new Date().toISOString(),
+    sourcePolicyVersion: PROGRAM_SOURCE_POLICY_VERSION,
   };
 }
 
@@ -3336,7 +3456,7 @@ export const __scoutParsers = {
   canonicalCountry,
   countryFromHost,
   isBannedHost,
-  isAcademicHost,
+  isOfficialUniversityUrl,
   cityMatches,
   locationChips,
   displayCountry,

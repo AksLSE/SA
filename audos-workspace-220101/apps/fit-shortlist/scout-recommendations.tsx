@@ -18,12 +18,13 @@ import {
   X,
 } from 'lucide-react';
 import { cn, tw, typography } from '../../lib/colors';
-import { deadlineStatus, researchProgramDetails } from './scout-agent';
+import { deadlineStatus, isOfficialUniversityUrl, researchProgramDetails } from './scout-agent';
 import { fetchProgramDetails, persistProgramDetails, useScout } from './scout-store';
 import {
   FitReason,
   NOT_FOR_ME_OPTIONS,
   ProgramDetails,
+  PROGRAM_SOURCE_POLICY_VERSION,
   ProgramRow,
   asArr,
   dayLabel,
@@ -44,10 +45,11 @@ function universityLogoUrl(website?: string | null): string {
   }
 }
 
-export function ProgramTile({ university, website, size = 'md' }: { university: string; website?: string | null; size?: 'sm' | 'md' | 'lg' }) {
+export function ProgramTile({ university, website, sourceVerified, size = 'md' }: { university: string; website?: string | null; sourceVerified?: boolean; size?: 'sm' | 'md' | 'lg' }) {
   const [imageFailed, setImageFailed] = useState(false);
   const dims = size === 'lg' ? 'w-14 h-14 rounded-xl text-lg' : size === 'sm' ? 'w-9 h-9 rounded-lg text-xs' : 'w-11 h-11 rounded-lg text-sm';
-  const logoUrl = !imageFailed ? universityLogoUrl(website) : '';
+  const trustedWebsite = sourceVerified && isOfficialUniversityUrl(website || '', university) ? website : undefined;
+  const logoUrl = !imageFailed ? universityLogoUrl(trustedWebsite) : '';
   return (
     <div
       className={cn(dims, 'flex items-center justify-center font-semibold flex-shrink-0 overflow-hidden border border-[var(--space-border-default)] bg-white')}
@@ -87,12 +89,15 @@ function cleanDeadlineFact(value?: string | null): string {
 // Compact verified-fact chips for list rows (only facts that survived the
 // evidence checks are stored, so whatever exists here is safe to show).
 function ProgramFactChips({ program }: { program: ProgramRow }) {
+  const sourceVerified =
+    program.program_type === 'apprenticeship' ||
+    (program.source_policy_version === PROGRAM_SOURCE_POLICY_VERSION && isOfficialUniversityUrl(program.website || '', program.university));
   const chips = [
     program.program_type === 'apprenticeship' ? 'Apprenticeship' : program.degree_type,
     program.country_name,
-    cleanDisplayFact(program.duration),
-    cleanDisplayFact(program.tuition),
-    cleanDeadlineFact(program.deadline) ? `Apply by ${cleanDeadlineFact(program.deadline)}` : '',
+    sourceVerified ? cleanDisplayFact(program.duration) : '',
+    sourceVerified ? cleanDisplayFact(program.tuition) : '',
+    sourceVerified && cleanDeadlineFact(program.deadline) ? `Apply by ${cleanDeadlineFact(program.deadline)}` : '',
   ]
     .map((c) => (c || '').trim())
     .filter(Boolean)
@@ -221,23 +226,60 @@ export function NotForMeModal({
 // Verified details — deep-dive researched live from the university's own
 // pages the first time a program is reviewed, then cached permanently.
 
-const detailsCache = new Map<number, ProgramDetails>();
+const detailsCache = new Map<number, { university: string; details: ProgramDetails }>();
 const detailsInFlight = new Map<number, Promise<ProgramDetails | null>>();
 
+function currentPolicyDetails(programId: number, university: string): ProgramDetails | null {
+  const cached = detailsCache.get(programId);
+  if (!cached) return null;
+  const details = cached.details;
+  const valid =
+    cached.university === university &&
+    details.sourcePolicyVersion === PROGRAM_SOURCE_POLICY_VERSION &&
+    Array.isArray(details.sections) &&
+    Array.isArray(details.sources) &&
+    details.sources.length > 0 &&
+    details.sections.length > 0 &&
+    details.sources.every((source) => isOfficialUniversityUrl(source.url, university)) &&
+    details.sections.every((section) =>
+      section.bullets.every((bullet) => !!bullet.source && isOfficialUniversityUrl(bullet.source, university))
+    );
+  if (!valid) detailsCache.delete(programId);
+  return valid ? details : null;
+}
+
 function loadDetails(email: string, program: ProgramRow): Promise<ProgramDetails | null> {
-  const cached = detailsCache.get(program.id);
+  if (
+    program.source_policy_version !== PROGRAM_SOURCE_POLICY_VERSION ||
+    !isOfficialUniversityUrl(program.website || '', program.university)
+  ) return Promise.resolve(null);
+  const cached = currentPolicyDetails(program.id, program.university);
   if (cached) return Promise.resolve(cached);
   const inFlight = detailsInFlight.get(program.id);
   if (inFlight) return inFlight;
   const promise = (async () => {
     const stored = await fetchProgramDetails(email, program.id);
-    if (stored) return stored;
+    if (
+      stored &&
+      stored.sourcePolicyVersion === PROGRAM_SOURCE_POLICY_VERSION &&
+      Array.isArray(stored.sections) &&
+      stored.sections.length > 0 &&
+      Array.isArray(stored.sources) &&
+      stored.sources.length > 0 &&
+      stored.sources.every((source) => isOfficialUniversityUrl(source.url, program.university)) &&
+      stored.sections.every((section) =>
+        section.bullets.every((bullet) => !!bullet.source && isOfficialUniversityUrl(bullet.source, program.university))
+      )
+    ) {
+      detailsCache.set(program.id, { university: program.university, details: stored });
+      return stored;
+    }
     const fresh = await researchProgramDetails(program);
     if (fresh) persistProgramDetails(email, program.id, fresh).catch(() => undefined);
     return fresh;
   })()
     .then((details) => {
-      if (details) detailsCache.set(program.id, details);
+      if (details) detailsCache.set(program.id, { university: program.university, details });
       return details;
     })
     .finally(() => detailsInFlight.delete(program.id));
@@ -247,15 +289,26 @@ function loadDetails(email: string, program: ProgramRow): Promise<ProgramDetails
 
 function VerifiedDetails({ program }: { program: ProgramRow }) {
   const { email } = useScout();
-  const [details, setDetails] = useState<ProgramDetails | null>(() => detailsCache.get(program.id) || null);
+  const programSourceVerified =
+    program.source_policy_version === PROGRAM_SOURCE_POLICY_VERSION &&
+    isOfficialUniversityUrl(program.website || '', program.university);
+  const [details, setDetails] = useState<ProgramDetails | null>(() =>
+    programSourceVerified ? currentPolicyDetails(program.id, program.university) : null
+  );
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const loading = !details && !failed;
 
   useEffect(() => {
     let cancelled = false;
-    setDetails(detailsCache.get(program.id) || null);
+    setDetails(programSourceVerified ? currentPolicyDetails(program.id, program.university) : null);
     setFailed(false);
+    if (!programSourceVerified) {
+      setFailed(true);
+      return () => {
+        cancelled = true;
+      };
+    }
     loadDetails(email, program)
       .then((d) => {
         if (cancelled) return;
@@ -269,7 +322,7 @@ function VerifiedDetails({ program }: { program: ProgramRow }) {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [program.id, email, attempt]);
+  }, [program.id, email, attempt, programSourceVerified]);
 
   return (
     <div className="mt-6">
@@ -347,25 +400,28 @@ function VerifiedDetails({ program }: { program: ProgramRow }) {
 // Shared program detail body (used by the carousel and the shortlist modal)
 
 export function ProgramDetailBody({ program }: { program: ProgramRow }) {
-  const fitReasons = asArr<FitReason>(program.fit_reasons as any);
+  const sourceVerified =
+    program.program_type === 'apprenticeship' ||
+    (program.source_policy_version === PROGRAM_SOURCE_POLICY_VERSION && isOfficialUniversityUrl(program.website || '', program.university));
+  const fitReasons = sourceVerified ? asArr<FitReason>(program.fit_reasons as any) : [];
   const facts: { label: string; value?: string | null }[] = [
     { label: 'Programme type', value: program.program_type === 'apprenticeship' ? 'Apprenticeship' : program.degree_type },
     { label: program.program_type === 'apprenticeship' ? 'Employer' : 'Institution', value: program.company_name || program.university },
     { label: 'Eligible country', value: program.country_name },
-    { label: 'Duration', value: cleanDisplayFact(program.duration) },
-    { label: 'Tuition', value: cleanDisplayFact(program.tuition) },
-    { label: 'Application deadline', value: cleanDeadlineFact(program.deadline) },
-    { label: 'Tests', value: cleanDisplayFact(program.tests) },
-    { label: 'GPA threshold', value: cleanDisplayFact(program.gpa) },
+    { label: 'Duration', value: sourceVerified ? cleanDisplayFact(program.duration) : '' },
+    { label: 'Tuition', value: sourceVerified ? cleanDisplayFact(program.tuition) : '' },
+    { label: 'Application deadline', value: sourceVerified ? cleanDeadlineFact(program.deadline) : '' },
+    { label: 'Tests', value: sourceVerified ? cleanDisplayFact(program.tests) : '' },
+    { label: 'GPA threshold', value: sourceVerified ? cleanDisplayFact(program.gpa) : '' },
   ];
   const knownFacts = facts.filter((f) => f.value && String(f.value).trim());
-  const displayTuition = cleanDisplayFact(program.tuition);
+  const displayTuition = sourceVerified ? cleanDisplayFact(program.tuition) : '';
 
   return (
     <>
       {/* Header card */}
       <div className="flex items-start gap-4">
-        <ProgramTile university={program.university} website={program.website} size="lg" />
+        <ProgramTile university={program.university} website={program.website} sourceVerified={sourceVerified} size="lg" />
         <div className="min-w-0 flex-1">
           <h2 className={`text-xl font-semibold leading-snug ${typography.color.primary}`}>{program.program_name}</h2>
           <div className={`flex items-center flex-wrap gap-x-2 gap-y-0.5 mt-1 text-sm ${typography.color.secondary}`}>
@@ -382,7 +438,7 @@ export function ProgramDetailBody({ program }: { program: ProgramRow }) {
                 <span>{displayTuition}</span>
               </>
             )}
-            {program.website && (
+            {program.website && (sourceVerified || program.program_type === 'apprenticeship') && (
               <>
                 <span className="opacity-40">•</span>
                 <a
@@ -400,12 +456,12 @@ export function ProgramDetailBody({ program }: { program: ProgramRow }) {
         </div>
       </div>
 
-      {program.summary && (
+      {sourceVerified && program.summary && (
         <p className={`mt-4 text-[15px] leading-relaxed whitespace-pre-line ${typography.color.primary}`}>
           <LinkText text={program.summary} />
         </p>
       )}
-      {program.eligibility_notes && (
+      {(sourceVerified || program.program_type === 'apprenticeship') && program.eligibility_notes && (
         <div className="mt-4 rounded-xl border border-[var(--space-brand-primary-200)] bg-[var(--space-brand-primary-50)] px-3.5 py-3">
           <p className={`text-xs font-semibold ${typography.color.brand}`}>Eligibility context</p>
           <p className={`mt-1 text-sm leading-relaxed ${typography.color.secondary}`}>{program.eligibility_notes}</p>
@@ -425,7 +481,7 @@ export function ProgramDetailBody({ program }: { program: ProgramRow }) {
             ))}
           </div>
         )}
-        {program.website && (
+        {program.website && (sourceVerified || program.program_type === 'apprenticeship') && (
           <a
             href={program.website}
             target="_blank"
@@ -772,7 +828,7 @@ export default function ScoutRecommendations() {
                     }}
                     className="flex items-center gap-3.5 px-4 py-3.5 hover:bg-[var(--space-surface-muted)]/60 cursor-pointer transition-colors"
                   >
-                    <ProgramTile university={p.university} website={p.website} />
+                    <ProgramTile university={p.university} website={p.website} sourceVerified={p.program_type === 'apprenticeship' || (p.source_policy_version === PROGRAM_SOURCE_POLICY_VERSION && isOfficialUniversityUrl(p.website || '', p.university))} />
                     <div className="min-w-0 flex-1">
                       <p className={`text-[15px] font-medium truncate ${typography.color.primary}`}>{p.program_name}</p>
                       <p className={`text-sm truncate ${typography.color.muted}`}>

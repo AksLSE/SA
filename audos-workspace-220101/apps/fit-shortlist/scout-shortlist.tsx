@@ -174,7 +174,12 @@ function BoardCard({ program, onOpen }: { program: ProgramRow; onOpen: () => voi
       )}
     >
       <div className="flex items-start gap-2.5 p-3">
-        <ProgramTile university={program.university} website={program.website} size="sm" />
+        <ProgramTile
+          university={program.university}
+          website={program.website}
+          sourceVerified={program.program_type === 'apprenticeship' || program.source_policy_version === 2}
+          size="sm"
+        />
         <div className="min-w-0 flex-1">
           <p className={`text-sm font-medium leading-snug line-clamp-2 ${typography.color.primary}`}>{program.program_name}</p>
           <p className={`text-xs mt-0.5 truncate ${typography.color.muted}`}>{program.university}</p>
