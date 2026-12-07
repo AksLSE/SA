@@ -12,7 +12,6 @@ import {
   MessageRow,
   ProfileData,
   ProgramDetails,
-  PROGRAM_SOURCE_POLICY_VERSION,
   ProgramRow,
   ProgramStatus,
   SkipFeedback,
@@ -405,7 +404,6 @@ export interface NewProgram {
   gpa?: string;
   duration?: string;
   website?: string;
-  source_policy_version?: number;
   summary?: string;
   fit_reasons?: { title: string; detail: string }[];
 }
@@ -424,14 +422,7 @@ export async function fetchProgramDetails(email: string, programId: number): Pro
       .get();
     const row = Array.isArray(data) && data.length ? data[0] : null;
     const details = row ? asObj<ProgramDetails | null>(row.details_json, null) : null;
-    return details &&
-      details.sourcePolicyVersion === PROGRAM_SOURCE_POLICY_VERSION &&
-      Array.isArray(details.sections) &&
-      details.sections.length &&
-      Array.isArray(details.sources) &&
-      details.sources.length
-      ? details
-      : null;
+    return details && Array.isArray(details.sections) && details.sections.length ? details : null;
   } catch {
     return null;
   }
@@ -1103,32 +1094,6 @@ export function useScoutStore(): ScoutStore {
       }));
       await db('scout_programs').bulkInsert(rows);
       await Promise.all(
-        rows.map(async (row, index) => {
-          const item = items[index];
-          if (item?.source_policy_version !== PROGRAM_SOURCE_POLICY_VERSION || !row.website) return;
-          try {
-            const { data } = await db('scout_programs')
-              .eq('user_email', email)
-              .eq('university', row.university)
-              .eq('program_name', row.program_name)
-              .eq('website', row.website)
-              .eq('recommended_at', row.recommended_at)
-              .orderBy('id', 'desc')
-              .limit(1)
-              .get();
-            const inserted = Array.isArray(data) && data.length ? data[0] : null;
-            if (!inserted?.id) return;
-            await db('scout_program_events').insert({
-              user_email: email,
-              program_id: inserted.id,
-              patch_json: { source_policy_version: PROGRAM_SOURCE_POLICY_VERSION },
-            });
-          } catch {
-            // A missing marker keeps the card in legacy/unverified display mode.
-          }
-        })
-      );
-      await Promise.all(
         rows.map(async (row) => {
           const programKey = row.website || `${row.university}:${row.program_name}`.toLowerCase();
           await Promise.all([
@@ -1162,7 +1127,7 @@ export function useScoutStore(): ScoutStore {
           ]);
         })
       );
-      await reloadPrograms(undefined, true);
+      await reloadPrograms();
       return rows.length;
     },
     [email, reloadPrograms]
